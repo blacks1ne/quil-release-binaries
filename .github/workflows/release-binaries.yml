@@ -3,8 +3,14 @@ name: release-binaries
 # Every 15 minutes: find the newest commit on upstream's default branch
 # that changes its version (`subpatch` or VERSION_STRING; .github/
 # version.sh); if this repo has no release for that version yet, build
-# node and qclient at that commit with the project's node/build.sh and
-# publish them as the latest release. notes/<version>.md,
+# node and qclient at that commit and publish them as a prerelease, never
+# marked latest. Linux builds run in the image vars.RELEASE_IMAGE names
+# by digest, with the second builder's cargo command and paths; darwin
+# builds use the project's node/build.sh. The publish duty signs a
+# prerelease once both builders' linux binaries match, uploads the
+# signature files, then the listing, and only then marks it latest: a
+# client reading releases/latest never sees an unsigned release.
+# notes/<version>.md,
 # when present, is appended to that version's release (at publication, or
 # by the notes job once it lands). A dispatch with dry_run builds and
 # uploads the binaries as run artifacts and publishes nothing.
@@ -14,9 +20,9 @@ name: release-binaries
 # version (the official binaries were rebuilt in place), the run builds
 # the default branch's tip if that is at the listed version (plus any
 # subpatch) and not released yet, as v<version>-<sha8> with the official
-# digests in its notes; upstream names no commit for the official
-# binaries, so this never claims to be them. A tip at another version
-# builds nothing and fails the run once, as the notice.
+# digests in its notes, never marked latest; upstream names no commit
+# for the official binaries, so this never claims to be them. A tip at
+# another version builds nothing and fails the run once, as the notice.
 on:
   schedule:
     - cron: '*/15 * * * *'
@@ -143,7 +149,8 @@ jobs:
         name: [linux-amd64, darwin-arm64]
         bin: [node, qclient]
         include:
-          # Pinned: binaries built on a newer image need its newer glibc.
+          # Linux builds in vars.RELEASE_IMAGE: its glibc, not the
+          # runner's, is the binaries' floor.
           - name: linux-amd64
             runs-on: ubuntu-24.04
             quil_platform: amd64_linux
@@ -159,6 +166,9 @@ jobs:
             bin_name: qclient
             out_base: crates/quil-client/build
     runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v5
         with:
@@ -169,10 +179,46 @@ jobs:
       - name: Pull LFS files
         run: git lfs pull
 
+      # The second builder's command and paths (quay-run's release step):
+      # source at /opt/upstream, target at /opt/target/upstream-tree, the
+      # registry under /root/.cargo, as root, no RUSTFLAGS, no cache.
+      # Paths reach the binary, so the builders agree only on these.
+      - name: build release ${{ matrix.bin }} binary in the pinned image
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
+          CRATE_NAME: ${{ matrix.crate }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          OUT: ${{ matrix.out_base }}/${{ matrix.quil_platform }}/${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_IMAGE" =~ ^[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]] || {
+            echo "::error::vars.RELEASE_IMAGE must name an image by digest (name@sha256:<64 hex>), got '$RELEASE_IMAGE'"; exit 1; }
+          # The image (about 9 GB unpacked) and a release target may outgrow
+          # the runner's free disk: drop toolchains this job never uses.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+          if [[ "$RELEASE_IMAGE" == ghcr.io/* ]]; then
+            printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          fi
+          docker pull -q "$RELEASE_IMAGE"
+          docker run --rm -v "$PWD:/opt/upstream" -w /opt/upstream \
+            -e CARGO_INCREMENTAL=0 -e CARGO_TARGET_DIR=/opt/target/upstream-tree \
+            -e CRATE_NAME -e BIN_NAME -e OUT "$RELEASE_IMAGE" bash -c '
+              set -euo pipefail
+              rustup toolchain install
+              rustc --version; clang --version | sed -n 1p
+              t=x86_64-unknown-linux-gnu
+              cargo build --locked --bin "$BIN_NAME" -p "$CRATE_NAME" --release --target "$t"
+              install -D -m 0755 "$CARGO_TARGET_DIR/$t/release/$BIN_NAME" "$OUT"'
+
       - id: native-deps
+        if: runner.os == 'macOS'
         uses: ./.github/actions/setup-native-deps
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - if: runner.os == 'macOS'
+        uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           rustflags: ""
           # The explicit cache below owns restore/save for this job.
@@ -182,6 +228,7 @@ jobs:
       # (bindgen, for librocksdb-sys); neither cargo nor the native key
       # fingerprints them, so a new version of either starts a new cache.
       - id: tools
+        if: runner.os == 'macOS'
         name: fingerprint build tools
         run: |
           set -euo pipefail
@@ -202,7 +249,8 @@ jobs:
       # binary (each resolves its own features) and the native
       # libraries, C++ compiler and build tools that C dependencies build
       # with.
-      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'macOS'
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.name }}-${{ matrix.bin }}-native-${{ steps.native-deps.outputs.cache-key }}-${{ hashFiles('.github/actions/setup-native-deps/action.yml') }}-tools-${{ steps.tools.outputs.key }}
           cache-bin: false
@@ -213,6 +261,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' || inputs.save_cache == true }}
 
       - name: build release ${{ matrix.bin }} binary
+        if: runner.os == 'macOS'
         env:
           QUIL_PLATFORM: ${{ matrix.quil_platform }}
           FLINT_DIR: ${{ runner.os == 'macOS' && steps.native-deps.outputs.flint-dir || '' }}
@@ -282,12 +331,13 @@ jobs:
           SHA: ${{ needs.detect.outputs.sha }}
           MODE: ${{ needs.detect.outputs.mode }}
           PUBLIC: ${{ needs.detect.outputs.public }}
+          RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
         run: |
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           tpl=release-body.md
           [ "$MODE" = release ] || tpl=release-body-public.md
-          sed -e "s|<version>|$NAME|g" -e "s|<bump-sha>|${SHA:0:8}|g" -e "s|<run-url>|$run_url|g" "$tpl" > body.md
+          sed -e "s|<version>|$NAME|g" -e "s|<bump-sha>|${SHA:0:8}|g" -e "s|<run-url>|$run_url|g" -e "s|<image>|$RELEASE_IMAGE|g" "$tpl" > body.md
           if [ "$MODE" = release ]; then
             bash .github/notes-section.sh "$VERSION" >> body.md
           else
@@ -299,7 +349,12 @@ jobs:
           if [ -n "$PUBLIC" ]; then printf '%s\n' "$PUBLIC" > public.txt; files+=(public.txt); fi
           # A notes commit can land on main while the builds run.
           bash .github/record.sh "record release v$NAME" "${files[@]}"
-          gh release create "v$NAME" assets/* --title "Node and qclient $NAME" --notes-file body.md --latest --target "$(git rev-parse HEAD)"
+          # Never latest here: a version release waits as a prerelease for
+          # the publish duty (signatures, listing, then latest); a follow
+          # release is no official version's build, so never latest.
+          flags=(--latest=false)
+          if [ "$MODE" = release ]; then flags+=(--prerelease); fi
+          gh release create "v$NAME" assets/* --title "Node and qclient $NAME" --notes-file body.md "${flags[@]}" --target "$(git rev-parse HEAD)"
 
   # The official listing changed and nothing is built: record it so the
   # next run sees no change; a notice also fails this run, once.
