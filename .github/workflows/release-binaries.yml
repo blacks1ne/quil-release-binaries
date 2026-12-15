@@ -4,8 +4,10 @@ name: release-binaries
 # that changes its version (`subpatch` or VERSION_STRING; .github/
 # version.sh); if this repo has no release for that version yet, build
 # node and qclient at that commit and publish them as a prerelease, never
-# marked latest. Linux builds run in the image vars.RELEASE_IMAGE names
-# by digest, with the second builder's cargo command and paths; darwin
+# marked latest. Linux builds run in the node release image (the
+# project's build image plus clang 18 as `clang`) vars.RELEASE_IMAGE
+# names by digest, with the second builder's cargo command, paths and
+# clang; each release's tools line names that rustc and clang. Darwin
 # builds use the project's node/build.sh. The publish duty signs a
 # prerelease once both builders' linux binaries match, uploads the
 # signature files, then the listing, and only then marks it latest: a
@@ -181,8 +183,10 @@ jobs:
 
       # The second builder's command and paths (quay-run's release step):
       # source at /opt/upstream, target at /opt/target/upstream-tree, the
-      # registry under /root/.cargo, as root, no RUSTFLAGS, no cache.
-      # Paths reach the binary, so the builders agree only on these.
+      # registry under /root/.cargo, as root, no RUSTFLAGS, no cache, a
+      # login shell with the image's clang 18 shim first on PATH (the
+      # lattice C built by clang 14 verifies about 4x slower). Paths and
+      # compiler reach the binary, so the builders agree only on these.
       - name: build release ${{ matrix.bin }} binary in the pinned image
         if: runner.os == 'Linux'
         env:
@@ -205,13 +209,17 @@ jobs:
           docker pull -q "$RELEASE_IMAGE"
           docker run --rm -v "$PWD:/opt/upstream" -w /opt/upstream \
             -e CARGO_INCREMENTAL=0 -e CARGO_TARGET_DIR=/opt/target/upstream-tree \
-            -e CRATE_NAME -e BIN_NAME -e OUT "$RELEASE_IMAGE" bash -c '
+            -e CRATE_NAME -e BIN_NAME -e OUT "$RELEASE_IMAGE" bash -lc '
               set -euo pipefail
+              export PATH=/opt/clang18-shim:"$PATH"
               rustup toolchain install
               rustc --version; clang --version | sed -n 1p
+              clang=$(clang --version | sed -n "1s/.*clang version \([0-9][0-9.]*\).*/\1/p")
+              [[ "$clang" == 18.* ]] || { echo "::error::clang is ${clang:-unknown}, not 18: not the release image"; exit 1; }
               t=x86_64-unknown-linux-gnu
               cargo build --locked --bin "$BIN_NAME" -p "$CRATE_NAME" --release --target "$t"
-              install -D -m 0755 "$CARGO_TARGET_DIR/$t/release/$BIN_NAME" "$OUT"'
+              install -D -m 0755 "$CARGO_TARGET_DIR/$t/release/$BIN_NAME" "$OUT"
+              printf "%s, clang %s\n" "$(rustc --version | cut -d" " -f1,2)" "$clang" > "$OUT.tools"'
 
       - id: native-deps
         if: runner.os == 'macOS'
@@ -284,6 +292,8 @@ jobs:
           grep -qF "$VERSION" version.txt || { echo "::error::$f --version does not report $VERSION"; exit 1; }
           a=${{ matrix.bin }}-$NAME-${{ matrix.name }}
           mkdir -p out && cp "$f" "out/$a"
+          # The linux build's tools line rides with its asset to the release job.
+          if [ "$RUNNER_OS" = Linux ]; then cp "$f.tools" "out/$a.tools"; cat "out/$a.tools"; fi
           cd out
           if [ "$RUNNER_OS" = macOS ]; then shasum -a 256 "$a" > "$a.sha256"; else sha256sum "$a" > "$a.sha256"; fi
           cat "$a.sha256"
@@ -310,7 +320,8 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: verify assets
+      - id: verify
+        name: verify assets
         env:
           NAME: ${{ needs.detect.outputs.name }}
         run: |
@@ -319,6 +330,14 @@ jobs:
           for b in node qclient; do for p in linux-amd64 darwin-arm64; do
             test -s "$b-$NAME-$p" && test -s "$b-$NAME-$p.sha256"
           done; done
+          # The linux builds' tools lines: one line, both alike, clang 18;
+          # they go in the release body, not its assets.
+          mkdir ../tools
+          mv -- node-"$NAME"-linux-amd64.tools qclient-"$NAME"-linux-amd64.tools ../tools/
+          tools=$(sort -u ../tools/*.tools)
+          [[ "$tools" =~ ^rustc\ [0-9][0-9.]*,\ clang\ 18\.[0-9.]+$ ]] || {
+            echo "::error::the linux builds' tools lines differ or are malformed:"; cat ../tools/*.tools; exit 1; }
+          echo "tools=$tools" >> "$GITHUB_OUTPUT"
           files=(*)
           [ "${#files[@]}" = 8 ] || { ls -l; echo "::error::expected 8 assets"; exit 1; }
           sha256sum -c -- *.sha256
@@ -332,12 +351,13 @@ jobs:
           MODE: ${{ needs.detect.outputs.mode }}
           PUBLIC: ${{ needs.detect.outputs.public }}
           RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
+          TOOLS: ${{ steps.verify.outputs.tools }}
         run: |
           set -euo pipefail
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           tpl=release-body.md
           [ "$MODE" = release ] || tpl=release-body-public.md
-          sed -e "s|<version>|$NAME|g" -e "s|<bump-sha>|${SHA:0:8}|g" -e "s|<run-url>|$run_url|g" -e "s|<image>|$RELEASE_IMAGE|g" "$tpl" > body.md
+          sed -e "s|<version>|$NAME|g" -e "s|<bump-sha>|${SHA:0:8}|g" -e "s|<run-url>|$run_url|g" -e "s|<image>|$RELEASE_IMAGE|g" -e "s|<tools>|$TOOLS|g" "$tpl" > body.md
           if [ "$MODE" = release ]; then
             bash .github/notes-section.sh "$VERSION" >> body.md
           else
