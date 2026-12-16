@@ -207,9 +207,13 @@ jobs:
             printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           fi
           docker pull -q "$RELEASE_IMAGE"
+          # The image has no git-lfs, so git cannot tell there whether the
+          # checkout is clean, and the node would name no source commit.
+          QUIL_BUILD_COMMIT=$(git rev-parse --verify HEAD)
+          export QUIL_BUILD_COMMIT
           docker run --rm -v "$PWD:/opt/upstream" -w /opt/upstream \
             -e CARGO_INCREMENTAL=0 -e CARGO_TARGET_DIR=/opt/target/upstream-tree \
-            -e CRATE_NAME -e BIN_NAME -e OUT "$RELEASE_IMAGE" bash -lc '
+            -e CRATE_NAME -e BIN_NAME -e OUT -e QUIL_BUILD_COMMIT "$RELEASE_IMAGE" bash -lc '
               set -euo pipefail
               export PATH=/opt/clang18-shim:"$PATH"
               rustup toolchain install
