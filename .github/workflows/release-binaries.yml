@@ -8,8 +8,10 @@ name: release-binaries
 # project's build image plus clang 18 as `clang`) vars.RELEASE_IMAGE
 # names by digest, with the second builder's cargo command, paths and
 # clang; each release's tools line names that rustc and clang. Darwin
-# builds use the project's node/build.sh. The publish duty signs a
-# prerelease once both builders' linux binaries match, uploads the
+# builds use the project's node/build.sh. linux-arm64 is built apart and
+# added to the release once it is out, with a checksum only: a release
+# goes out without it if its build fails. The publish duty signs a
+# prerelease once both builders' linux-amd64 binaries match, uploads the
 # signature files, then the listing, and only then marks it latest: a
 # client reading releases/latest never sees an unsigned release.
 # notes/<version>.md,
@@ -69,6 +71,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: bash .github/test-version.sh
       - run: bash .github/test-public.sh
+      - run: bash .github/test-assets.sh
 
   # mode: release (build and publish), notes (already released: update
   # its notes), dry (build only), follow (the official listing changed:
@@ -322,29 +325,24 @@ jobs:
       - uses: actions/download-artifact@v7
         with:
           path: assets
+          pattern: '*-linux-amd64'
           merge-multiple: true
 
+      - uses: actions/download-artifact@v7
+        with:
+          path: assets
+          pattern: '*-darwin-arm64'
+          merge-multiple: true
+
+      # The linux builds' tools line goes in the release body.
       - id: verify
         name: verify assets
         env:
           NAME: ${{ needs.detect.outputs.name }}
         run: |
           set -euo pipefail
-          cd assets
-          for b in node qclient; do for p in linux-amd64 darwin-arm64; do
-            test -s "$b-$NAME-$p" && test -s "$b-$NAME-$p.sha256"
-          done; done
-          # The linux builds' tools lines: one line, both alike, clang 18;
-          # they go in the release body, not its assets.
-          mkdir ../tools
-          mv -- node-"$NAME"-linux-amd64.tools qclient-"$NAME"-linux-amd64.tools ../tools/
-          tools=$(sort -u ../tools/*.tools)
-          [[ "$tools" =~ ^rustc\ [0-9][0-9.]*,\ clang\ 18\.[0-9.]+$ ]] || {
-            echo "::error::the linux builds' tools lines differ or are malformed:"; cat ../tools/*.tools; exit 1; }
+          tools=$(bash .github/assets.sh check assets "$NAME" linux-amd64 darwin-arm64)
           echo "tools=$tools" >> "$GITHUB_OUTPUT"
-          files=(*)
-          [ "${#files[@]}" = 8 ] || { ls -l; echo "::error::expected 8 assets"; exit 1; }
-          sha256sum -c -- *.sha256
 
       - name: publish
         env:
@@ -379,6 +377,138 @@ jobs:
           flags=(--latest=false)
           if [ "$MODE" = release ]; then flags+=(--prerelease); fi
           gh release create "v$NAME" assets/* --title "Node and qclient $NAME" --notes-file body.md "${flags[@]}" --target "$(git rev-parse HEAD)"
+
+  # linux-arm64: its own jobs, which the release job never waits for, so
+  # neither a failure nor a slow runner here holds back the other
+  # platforms. vars.RELEASE_IMAGE is amd64 only; the image is built here
+  # from the commit's docker/Dockerfile.source, the same ubuntu 22.04 base
+  # (glibc 2.35), plus the same clang 18.
+  build-arm64:
+    needs: detect
+    if: contains(fromJSON('["release", "follow", "dry"]'), needs.detect.outputs.mode)
+    name: ${{ matrix.bin }} (linux-arm64)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bin: node
+            crate: quil-node
+            bin_name: quil-node
+          - bin: qclient
+            crate: quil-client
+            bin_name: qclient
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.detect.outputs.sha }}
+          lfs: true
+
+      - name: Pull LFS files
+        run: git lfs pull
+
+      # This repository's assets.sh, beside the upstream source.
+      - uses: actions/checkout@v5
+        with:
+          path: release-tools
+
+      - name: build the image
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+          docker build -f docker/Dockerfile.source --target common-context -t quil-build-arm64 .
+          docker build -t quil-release-arm64 - <<'EOF'
+          FROM quil-build-arm64
+          RUN set -eux; apt-get update; apt-get install -y --no-install-recommends gnupg; \
+              install -d -m 0755 /etc/apt/keyrings; \
+              wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /etc/apt/keyrings/apt.llvm.org.gpg; \
+              echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" > /etc/apt/sources.list.d/llvm18.list; \
+              apt-get update; apt-get install -y --no-install-recommends clang-18; \
+              mkdir -p /opt/clang18-shim; ln -s /usr/bin/clang-18 /opt/clang18-shim/clang
+          EOF
+
+      # The linux-amd64 build's command and paths; then the proof of its
+      # glibc floor and of the lattice C's compiler.
+      - name: build release ${{ matrix.bin }} binary
+        env:
+          CRATE_NAME: ${{ matrix.crate }}
+          BIN_NAME: ${{ matrix.bin_name }}
+          OUT: out/${{ matrix.bin }}-${{ needs.detect.outputs.name }}-linux-arm64
+        run: |
+          set -euo pipefail
+          QUIL_BUILD_COMMIT=$(git rev-parse --verify HEAD)
+          export QUIL_BUILD_COMMIT
+          docker run --rm -v "$PWD:/opt/upstream" -w /opt/upstream \
+            -e CARGO_INCREMENTAL=0 -e CARGO_TARGET_DIR=/opt/target/upstream-tree \
+            -e CRATE_NAME -e BIN_NAME -e OUT -e QUIL_BUILD_COMMIT quil-release-arm64 bash -c '
+              set -euo pipefail
+              export PATH=/opt/clang18-shim:"$PATH"
+              rustup toolchain install
+              rustc --version; clang --version | sed -n 1p
+              clang=$(clang --version | sed -n "1s/.*clang version \([0-9][0-9.]*\).*/\1/p")
+              t=aarch64-unknown-linux-gnu
+              cargo build --locked --bin "$BIN_NAME" -p "$CRATE_NAME" --release --target "$t"
+              install -D -m 0755 "$CARGO_TARGET_DIR/$t/release/$BIN_NAME" "$OUT"
+              printf "%s, clang %s\n" "$(rustc --version | cut -d" " -f1,2)" "$clang" > "$OUT.tools"
+              lattice=$(find "$CARGO_TARGET_DIR/$t/release/build" -name libquil_lattice_proof.a)
+              bash release-tools/.github/assets.sh elf "$OUT" "$lattice"'
+
+      - name: check the asset
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          ASSET: ${{ matrix.bin }}-${{ needs.detect.outputs.name }}-linux-arm64
+        run: |
+          set -euo pipefail
+          sudo chown -R "$(id -u):$(id -g)" out
+          cd out
+          file "$ASSET"
+          ldd "$ASSET" || true
+          "./$ASSET" --version | tee ../version.txt
+          grep -qF "$VERSION" ../version.txt || { echo "::error::$ASSET --version does not report $VERSION"; exit 1; }
+          cat "$ASSET.tools"
+          sha256sum "$ASSET" | tee "$ASSET.sha256"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.bin }}-linux-arm64
+          path: out/
+          retention-days: 7
+
+  # Adds the linux-arm64 files to the published release, or fails saying
+  # that it goes without them. A dry run checks the files and stops there.
+  add-arm64:
+    needs: [detect, release, build-arm64]
+    if: ${{ !cancelled() && (needs.release.result == 'success' || needs.detect.outputs.mode == 'dry') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      NAME: ${{ needs.detect.outputs.name }}
+    steps:
+      - if: needs.build-arm64.result != 'success'
+        run: |
+          echo "::error::v$NAME has no linux-arm64 files: their build failed; the other platforms are not affected"
+          exit 1
+
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: assets
+          pattern: '*-linux-arm64'
+          merge-multiple: true
+
+      - name: verify assets
+        run: bash .github/assets.sh check assets "$NAME" linux-arm64
+
+      # Checksum only: the publish duty signs and lists linux-amd64 alone.
+      - if: needs.detect.outputs.mode != 'dry'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$NAME" assets/* -R "$GITHUB_REPOSITORY" --clobber
 
   # The official listing changed and nothing is built: record it so the
   # next run sees no change; a notice also fails this run, once.
