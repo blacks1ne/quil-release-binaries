@@ -17,6 +17,72 @@ Each asset has a `.sha256` file:
 
 Only the linux-amd64 binaries are signed; the macOS binaries are not notarized. After verifying one, clear its quarantine flag with `xattr -d com.apple.quarantine <asset>`.
 
+## Run a node that updates from these releases
+
+qclient can install the node from these releases and keep it updated,
+trusting only this repository's release key. It needs root (sudo) and
+cron, on Linux x86_64 with glibc 2.35 (Ubuntu 22.04) or newer. Only the
+linux-amd64 builds here are signed, so this does not work on macOS or
+Linux arm64. The official qclient 2.1.0.25 already has the options used
+below.
+
+1. Install the official qclient, if you have none:
+
+   ```
+   curl -fsSL https://raw.githubusercontent.com/QuilibriumNetwork/monorepo/HEAD/install-qclient.sh | sudo bash
+   ```
+
+2. Store this release source and turn auto-update on:
+
+   ```
+   sudo qclient node auto-update enable \
+     --release-source https://github.com/blacks1ne/quil-release-binaries/releases/latest/download \
+     --release-key 7a7a8b5a60fb4652f89fa4871409f2f0a5d87aa99f38957c4efaf3aa1e1fd0c88f8d65dc0585c5fd838ff636d4801104ae9e37b89e016d4a80
+   ```
+
+3. Install qclient and the node from here, then start the node:
+
+   ```
+   sudo qclient update
+   sudo qclient node install
+   sudo qclient node service enable
+   sudo qclient node service start
+   ```
+
+   On a host that already runs a node installed by qclient, replace the
+   last three lines with `sudo qclient node update --restart`.
+
+What it does: every 10 minutes root's cron runs `qclient node update
+--restart` against this source. A release installs only when its
+`.dgst` names its own file, the file matches it, and its `.dgst.sig.1`
+verifies under that key; anything else is refused and nothing is
+installed.
+An update restarts a running node; a stopped node stays stopped and runs
+the new release at its next start. qclient itself updates only when you
+run `sudo qclient update`. If a command says another install or update is
+running, the cron job holds the lock: run it again a minute later.
+
+- `sudo qclient node auto-update status` shows whether the job is on and
+  which source it uses.
+- `sudo qclient node auto-update disable` turns it off and keeps the
+  source.
+
+### Back to the official releases
+
+Do this only once the official release listing has reached the version
+you run, or your node goes back to an older release:
+
+```
+sudo qclient node auto-update disable
+sudo qclient node update --release-source official --allow-downgrade --restart
+sudo qclient update --release-source official --allow-downgrade
+sudo qclient node auto-update enable --release-source official
+```
+
+The last command removes the stored source and turns auto-update on
+again, now from the official releases. qclient refuses it while a release
+from here is still linked, as the node would not start it afterwards.
+
 ## Support
 
 These builds are not affiliated with or endorsed by Quilibrium. Report build problems in this repository's issues; node and protocol issues belong in the monorepo.
