@@ -6,7 +6,7 @@
 #       a .tools file per linux binary, and nothing else. Moves the .tools
 #       files to DIR.tools (they are no release assets) and prints their
 #       one line, "rustc X, clang 18.Y"; prints nothing without a linux
-#       platform.
+#       platform. BINS="node" (or qclient) checks that binary alone.
 #   elf BINARY LATTICE_ARCHIVE   BINARY needs no GLIBC symbol newer than
 #       2.35 (ubuntu 22.04, the oldest system the linux builds run on), and
 #       clang 18 compiled the lattice archive's C.
@@ -19,7 +19,7 @@ check() {
   dir=$(cd "$1" && pwd)
   shift 2
   cd "$dir"
-  for p in "$@"; do for b in node qclient; do
+  for p in "$@"; do for b in ${BINS:-node qclient}; do
     f=$b-$name-$p
     [ -s "$f" ] || die "$f is missing or empty"
     [ -s "$f.sha256" ] || die "$f.sha256 is missing or empty"

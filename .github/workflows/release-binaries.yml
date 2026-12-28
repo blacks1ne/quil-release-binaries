@@ -7,8 +7,10 @@ name: release-binaries
 # marked latest. Linux builds run in the node release image (the
 # project's build image plus clang 18 as `clang`) vars.RELEASE_IMAGE
 # names by digest, with the second builder's cargo command, paths and
-# clang; each release's tools line names that rustc and clang. Darwin
-# builds use the project's node/build.sh. linux-arm64 is built apart and
+# clang; each release's tools line names that rustc and clang. darwin-arm64
+# has its own workflow (release-darwin.yml), which adds its files to the
+# release and retries, so a missing macOS runner holds back nothing here.
+# linux-arm64 is built apart and
 # added to the release once it is out, with a checksum only: a release
 # goes out without it if its build fails. The publish duty signs a
 # prerelease once both builders' linux-amd64 binaries match, uploads the
@@ -43,10 +45,6 @@ on:
         description: Upstream commit to build (dry runs only; default the newest version change)
         type: string
         default: ''
-      save_cache:
-        description: Save the dependency cache from this branch too (main always saves)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -151,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [linux-amd64, darwin-arm64]
+        name: [linux-amd64]
         bin: [node, qclient]
         include:
           # Linux builds in vars.RELEASE_IMAGE: its glibc, not the
@@ -159,9 +157,6 @@ jobs:
           - name: linux-amd64
             runs-on: ubuntu-24.04
             quil_platform: amd64_linux
-          - name: darwin-arm64
-            runs-on: macos-15
-            quil_platform: arm64_macos
           - bin: node
             crate: quil-node
             bin_name: quil-node
@@ -191,7 +186,6 @@ jobs:
       # lattice C built by clang 14 verifies about 4x slower). Paths and
       # compiler reach the binary, so the builders agree only on these.
       - name: build release ${{ matrix.bin }} binary in the pinned image
-        if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_IMAGE: ${{ vars.RELEASE_IMAGE }}
@@ -228,64 +222,6 @@ jobs:
               install -D -m 0755 "$CARGO_TARGET_DIR/$t/release/$BIN_NAME" "$OUT"
               printf "%s, clang %s\n" "$(rustc --version | cut -d" " -f1,2)" "$clang" > "$OUT.tools"'
 
-      - id: native-deps
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/setup-native-deps
-
-      - if: runner.os == 'macOS'
-        uses: actions-rust-lang/setup-rust-toolchain@v1
-        with:
-          rustflags: ""
-          # The explicit cache below owns restore/save for this job.
-          cache: false
-
-      # Dependency build scripts also run cmake (aws-lc-sys) and libclang
-      # (bindgen, for librocksdb-sys); neither cargo nor the native key
-      # fingerprints them, so a new version of either starts a new cache.
-      - id: tools
-        if: runner.os == 'macOS'
-        name: fingerprint build tools
-        run: |
-          set -euo pipefail
-          tools="$ImageOS $(cmake --version | sed -n 1p) $(clang --version | sed -n 1p)"
-          echo "$tools"
-          echo "key=$(printf '%s' "$tools" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      # Restores compiled dependencies only: before saving, the action
-      # deletes the artifacts of every crate inside the checkout, so the
-      # project's own code, and the native libraries it links, is built
-      # from the checkout each time. Cargo reuses a dependency only when
-      # its fingerprint (source checksum, rustc, profile, features,
-      # flags, target) matches. The action adds rustc's version, the
-      # CARGO*/CC*/CFLAGS*/CXX*/CMAKE*/RUST* variables and a hash of
-      # Cargo.lock's external packages, the manifests without versions,
-      # rust-toolchain.toml and .cargo/config.toml to the key, so a
-      # subpatch bump keeps it. The shared key adds the platform, the
-      # binary (each resolves its own features) and the native
-      # libraries, C++ compiler and build tools that C dependencies build
-      # with.
-      - if: runner.os == 'macOS'
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-${{ matrix.name }}-${{ matrix.bin }}-native-${{ steps.native-deps.outputs.cache-key }}-${{ hashFiles('.github/actions/setup-native-deps/action.yml') }}-tools-${{ steps.tools.outputs.key }}
-          cache-bin: false
-          # No cache-on-failure: an exact key hit is never saved again,
-          # so a failed or cancelled build's partial set would stay.
-          # Main saves. A branch saves only on request (to measure a
-          # warm build); its entries are visible to that branch alone.
-          save-if: ${{ github.ref == 'refs/heads/main' || inputs.save_cache == true }}
-
-      - name: build release ${{ matrix.bin }} binary
-        if: runner.os == 'macOS'
-        env:
-          QUIL_PLATFORM: ${{ matrix.quil_platform }}
-          FLINT_DIR: ${{ runner.os == 'macOS' && steps.native-deps.outputs.flint-dir || '' }}
-          CRATE_NAME: ${{ matrix.crate }}
-          BIN_NAME: ${{ matrix.bin_name }}
-          OUT_BIN_NAME: ${{ matrix.bin }}
-          OUT_BASE_DIR: ${{ matrix.out_base }}
-        run: bash node/build.sh
-
       - name: check and name the asset
         env:
           VERSION: ${{ needs.detect.outputs.version }}
@@ -294,15 +230,15 @@ jobs:
           set -euo pipefail
           f=${{ matrix.out_base }}/${{ matrix.quil_platform }}/${{ matrix.bin }}
           file "$f"
-          if [ "$RUNNER_OS" = macOS ]; then otool -L "$f"; else ldd "$f" || true; fi
+          ldd "$f" || true
           "$f" --version | tee version.txt
           grep -qF "$VERSION" version.txt || { echo "::error::$f --version does not report $VERSION"; exit 1; }
           a=${{ matrix.bin }}-$NAME-${{ matrix.name }}
           mkdir -p out && cp "$f" "out/$a"
-          # The linux build's tools line rides with its asset to the release job.
-          if [ "$RUNNER_OS" = Linux ]; then cp "$f.tools" "out/$a.tools"; cat "out/$a.tools"; fi
+          # The build's tools line rides with its asset to the release job.
+          cp "$f.tools" "out/$a.tools"; cat "out/$a.tools"
           cd out
-          if [ "$RUNNER_OS" = macOS ]; then shasum -a 256 "$a" > "$a.sha256"; else sha256sum "$a" > "$a.sha256"; fi
+          sha256sum "$a" > "$a.sha256"
           cat "$a.sha256"
 
       - uses: actions/upload-artifact@v6
@@ -328,12 +264,6 @@ jobs:
           pattern: '*-linux-amd64'
           merge-multiple: true
 
-      - uses: actions/download-artifact@v7
-        with:
-          path: assets
-          pattern: '*-darwin-arm64'
-          merge-multiple: true
-
       # The linux builds' tools line goes in the release body.
       - id: verify
         name: verify assets
@@ -341,7 +271,7 @@ jobs:
           NAME: ${{ needs.detect.outputs.name }}
         run: |
           set -euo pipefail
-          tools=$(bash .github/assets.sh check assets "$NAME" linux-amd64 darwin-arm64)
+          tools=$(bash .github/assets.sh check assets "$NAME" linux-amd64)
           echo "tools=$tools" >> "$GITHUB_OUTPUT"
 
       - name: publish

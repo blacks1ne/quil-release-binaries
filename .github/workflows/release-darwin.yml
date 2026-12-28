@@ -1,0 +1,221 @@
+name: release-darwin
+
+# Adds the darwin-arm64 node and qclient to the newest release. Apart from
+# release-binaries, which publishes without them: macOS runners can be
+# missing for hours. Runs after each release-binaries run (its schedule
+# included), builds each darwin file the newest release still lacks from
+# that release's commit (released.txt), and adds the ones that built; a
+# failed one is tried again by the next run, until a newer release. A
+# dispatch with tag fills an older release; with dry_run it builds and
+# uploads run artifacts only.
+on:
+  workflow_run:
+    workflows: [release-binaries]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to fill (v<version>; default the newest)
+        type: string
+        default: ''
+      dry_run:
+        description: Build both binaries and upload artifacts only; change no release
+        type: boolean
+        default: false
+      save_cache:
+        description: Save the dependency cache from this branch too (main always saves)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# One publishing run at a time; the waiting one reads the release again.
+concurrency:
+  group: ${{ inputs.dry_run && format('release-darwin-dry-{0}', github.ref) || 'release-darwin' }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: QuilibriumNetwork/monorepo
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # bins: the binaries to build, a JSON list; empty when the release has
+  # them all or is not out yet.
+  detect:
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.d.outputs.sha }}
+      version: ${{ steps.d.outputs.version }}
+      name: ${{ steps.d.outputs.name }}
+      bins: ${{ steps.d.outputs.bins }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+
+      - id: d
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" != true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::only main publishes; dispatch from $GITHUB_REF with dry_run"; exit 1
+          fi
+          if [ -n "$TAG" ]; then
+            line=$(awk -v t="$TAG" '$1 == t' released.txt | tail -n 1)
+          else
+            line=$(tail -n 1 released.txt)
+          fi
+          read -r tag sha _ <<< "$line" || true
+          [[ "$tag" =~ ^v[0-9.]+(-[0-9a-f]{8})?$ && "$sha" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "::error::released.txt has no usable line for '${TAG:-the newest release}': '$line'"; exit 1; }
+          name=${tag#v}
+          missing=()
+          if [ "$DRY_RUN" = true ]; then
+            missing=(node qclient)
+          elif assets=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); then
+            for b in node qclient; do
+              f=$b-$name-darwin-arm64
+              if ! grep -qxF "$f" <<< "$assets" || ! grep -qxF "$f.sha256" <<< "$assets"; then missing+=("$b"); fi
+            done
+          else
+            echo "::error::release $tag could not be read"; exit 1
+          fi
+          bins=$(jq -cn '$ARGS.positional' --args "${missing[@]}")
+          echo "$tag at $sha: to build $bins"
+          { echo "sha=$sha"; echo "version=${name%%-*}"; echo "name=$name"; echo "bins=$bins"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.bins != '[]'
+    name: ${{ matrix.bin }} (darwin-arm64)
+    strategy:
+      fail-fast: false
+      matrix:
+        bin: ${{ fromJSON(needs.detect.outputs.bins) }}
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.detect.outputs.sha }}
+          lfs: true
+
+      - name: Pull LFS files
+        run: git lfs pull
+
+      - id: native-deps
+        uses: ./.github/actions/setup-native-deps
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          rustflags: ""
+          # The explicit cache below owns restore/save for this job.
+          cache: false
+
+      # Dependency build scripts also run cmake (aws-lc-sys) and libclang
+      # (bindgen, for librocksdb-sys); neither cargo nor the native key
+      # fingerprints them, so a new version of either starts a new cache.
+      - id: tools
+        name: fingerprint build tools
+        run: |
+          set -euo pipefail
+          tools="$ImageOS $(cmake --version | sed -n 1p) $(clang --version | sed -n 1p)"
+          echo "$tools"
+          echo "key=$(printf '%s' "$tools" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      # Restores compiled dependencies only: before saving, the action
+      # deletes the artifacts of every crate inside the checkout, so the
+      # project's own code, and the native libraries it links, is built
+      # from the checkout each time. Cargo reuses a dependency only when
+      # its fingerprint (source checksum, rustc, profile, features,
+      # flags, target) matches. The action adds rustc's version, the
+      # CARGO*/CC*/CFLAGS*/CXX*/CMAKE*/RUST* variables and a hash of
+      # Cargo.lock's external packages, the manifests without versions,
+      # rust-toolchain.toml and .cargo/config.toml to the key, so a
+      # subpatch bump keeps it. The shared key adds the platform, the
+      # binary (each resolves its own features) and the native
+      # libraries, C++ compiler and build tools that C dependencies build
+      # with.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-darwin-arm64-${{ matrix.bin }}-native-${{ steps.native-deps.outputs.cache-key }}-${{ hashFiles('.github/actions/setup-native-deps/action.yml') }}-tools-${{ steps.tools.outputs.key }}
+          cache-bin: false
+          # No cache-on-failure: an exact key hit is never saved again,
+          # so a failed or cancelled build's partial set would stay.
+          # Main saves. A branch saves only on request (to measure a
+          # warm build); its entries are visible to that branch alone.
+          save-if: ${{ github.ref == 'refs/heads/main' || inputs.save_cache == true }}
+
+      - name: build release ${{ matrix.bin }} binary
+        env:
+          QUIL_PLATFORM: arm64_macos
+          FLINT_DIR: ${{ steps.native-deps.outputs.flint-dir }}
+          CRATE_NAME: ${{ matrix.bin == 'node' && 'quil-node' || 'quil-client' }}
+          BIN_NAME: ${{ matrix.bin == 'node' && 'quil-node' || 'qclient' }}
+          OUT_BIN_NAME: ${{ matrix.bin }}
+          OUT_BASE_DIR: ${{ matrix.bin == 'node' && 'node/build' || 'crates/quil-client/build' }}
+        run: bash node/build.sh
+
+      - name: check and name the asset
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          ASSET: ${{ matrix.bin }}-${{ needs.detect.outputs.name }}-darwin-arm64
+          BUILT: ${{ matrix.bin == 'node' && 'node/build' || 'crates/quil-client/build' }}/arm64_macos/${{ matrix.bin }}
+        run: |
+          set -euo pipefail
+          file "$BUILT"
+          otool -L "$BUILT"
+          "$BUILT" --version | tee version.txt
+          grep -qF "$VERSION" version.txt || { echo "::error::$BUILT --version does not report $VERSION"; exit 1; }
+          mkdir -p out && cp "$BUILT" "out/$ASSET"
+          cd out
+          shasum -a 256 "$ASSET" | tee "$ASSET.sha256"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ${{ matrix.bin }}-darwin-arm64
+          path: out/
+          retention-days: 7
+
+  # Adds what built: one failed binary does not hold back the other. A
+  # dry run checks the files and stops there.
+  add:
+    needs: [detect, build]
+    if: ${{ !cancelled() && needs.detect.result == 'success' && needs.detect.outputs.bins != '[]' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      NAME: ${{ needs.detect.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v7
+        with:
+          path: assets
+          pattern: '*-darwin-arm64'
+          merge-multiple: true
+
+      - name: verify assets
+        run: |
+          set -euo pipefail
+          built=()
+          for b in node qclient; do
+            if [ -e "assets/$b-$NAME-darwin-arm64" ]; then built+=("$b"); fi
+          done
+          [ "${#built[@]}" -gt 0 ] || {
+            echo "::error::v$NAME gets no macOS file from this run: no build ended well; the next run tries again"; exit 1; }
+          BINS="${built[*]}" bash .github/assets.sh check assets "$NAME" darwin-arm64
+          echo "verified: ${built[*]}"
+
+      - if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "v$NAME" assets/* -R "$GITHUB_REPOSITORY" --clobber

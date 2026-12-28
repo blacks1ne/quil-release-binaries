@@ -40,26 +40,28 @@ built() {
     [[ "$p" != linux-* ]] || echo "$tools" > "$d/$f.tools"
   done; done
 }
-main() { bash "$ash" check "$d" "$N" linux-amd64 darwin-arm64; }
+main() { bash "$ash" check "$d" "$N" linux-amd64; }
+mac() { BINS=$1 bash "$ash" check "$d" "$N" darwin-arm64; }
 arm() { bash "$ash" check "$d" "$N" linux-arm64; }
 
-built linux-amd64 darwin-arm64
-expect "check: a release without linux-arm64" "$tools" main
-expect "check: its 8 assets stay, no tools file" 8 bash -c 'ls "$1" | grep -vc tools' _ "$d"
+built linux-amd64
+expect "check: a release of linux-amd64 alone" "$tools" main
+expect "check: its 4 assets stay, no tools file" 4 bash -c 'ls "$1" | grep -vc tools' _ "$d"
 built linux-arm64
 expect "check: the linux-arm64 files" "$tools" arm
 expect "check: their 4 assets stay, no tools file" 4 bash -c 'ls "$1" | grep -vc tools' _ "$d"
 built darwin-arm64
-expect "check: no linux platform, no tools line" "" bash "$ash" check "$d" "$N" darwin-arm64
+expect "check: no linux platform, no tools line" "" mac "node qclient"
+expect "check: a second darwin binary beside the one asked" "!expected 2 assets, got 4" mac node
+rm "$d/qclient-$N-darwin-arm64" "$d/qclient-$N-darwin-arm64.sha256"
+expect "check: one darwin binary alone" "" mac node
+expect "check: the darwin binary not built" "!qclient-$N-darwin-arm64 is missing" mac qclient
 
 for f in node-$N-linux-arm64 qclient-$N-linux-arm64 node-$N-linux-arm64.sha256 qclient-$N-linux-arm64.tools; do
   built linux-arm64
   rm "$d/$f"
   expect "check: $f missing" "!$f is missing or empty" arm
 done
-built linux-amd64 darwin-arm64
-rm "$d/qclient-$N-darwin-arm64"
-expect "check: a missing darwin file" "!qclient-$N-darwin-arm64 is missing" main
 built linux-arm64
 : > "$d/node-$N-linux-arm64"
 expect "check: an empty binary" "!node-$N-linux-arm64 is missing or empty" arm
@@ -70,7 +72,7 @@ built linux-arm64
 cp "$d/node-$N-linux-arm64.sha256" "$d/qclient-$N-linux-arm64.sha256"
 expect "check: a checksum of another file" "!is not one line naming qclient" arm
 built linux-amd64 linux-arm64 darwin-arm64
-expect "check: a file of another platform" "!expected 8 assets, got 14" main
+expect "check: a file of another platform" "!expected 4 assets, got 14" main
 built linux-arm64
 echo 'rustc 1.95.0, clang 14.0.0' | tee "$d/node-$N-linux-arm64.tools" > "$d/qclient-$N-linux-arm64.tools"
 expect "check: clang 14 builds" "!tools lines differ or are malformed" arm
