@@ -1,11 +1,28 @@
-Unofficial node and qclient builds for <version>, published until the official release listings catch up. Built automatically from the release branch's bump commit <bump-sha> on GitHub-hosted runners (<run-url>): linux-amd64 binaries with `cargo build --locked --release` in the container image `<image>`, linux-arm64 with the same command in an image built from the commit's `docker/Dockerfile.source` plus clang 18, macOS binaries with the project's `node/build.sh`; nothing is added to the source. A version is published as a prerelease and marked latest only once its linux-amd64 binaries match a second, independent build and are signed.
+Unofficial node and qclient builds for <version>, published until the official release listings catch up.
 
-linux-amd64 build tools: <tools>.
+### Downloads
 
-Assets: `node-<version>-linux-amd64` and `qclient-<version>-linux-amd64`, each with a `.sha256` file. Verify before use: `sha256sum -c <asset>.sha256` on Linux, `shasum -a 256 -c <asset>.sha256` on macOS.
+| Platform | Files | Signed |
+|---|---|---|
+| Linux x86-64 | `node-<version>-linux-amd64`<br>`qclient-<version>-linux-amd64` | yes |
+| Linux ARM64 | `node-<version>-linux-arm64`<br>`qclient-<version>-linux-arm64` | no |
+| macOS ARM64 | `node-<version>-darwin-arm64`<br>`qclient-<version>-darwin-arm64` | no, and not notarized |
 
-`node-<version>-linux-arm64` and `qclient-<version>-linux-arm64` are added when their build ends, unsigned, with a `.sha256` file each; if they are missing, the run linked above says why.
+ARM64 and macOS files are added when their builds end. If one is missing:
+- **Linux ARM64:** the [build run](<run-url>) says why.
+- **macOS:** a failed build is retried until the next release.
 
-`node-<version>-darwin-arm64` and `qclient-<version>-darwin-arm64` are built by a separate workflow and added when their build ends, with a `.sha256` file each; a failed macOS build is retried until the next release.
+### Verify before use
 
-The macOS binaries are not signed or notarized; after verifying one, clear its quarantine flag with `xattr -d com.apple.quarantine <asset>`.
+Each file has a matching `.sha256` file:
+- **Linux:** `sha256sum -c <asset>.sha256`
+- **macOS:** `shasum -a 256 -c <asset>.sha256`, then clear the quarantine flag with `xattr -d com.apple.quarantine <asset>`
+
+### How these were built
+
+Built automatically on GitHub-hosted runners from the release branch's bump commit <bump-sha>. Nothing is added to the source.
+- **Linux x86-64:** `cargo build --locked --release` with <tools>, in the image `<image>`
+- **Linux ARM64:** the same command, in an image built from the commit's `docker/Dockerfile.source` plus clang 18
+- **macOS:** the project's `node/build.sh`
+
+A version starts as a prerelease. It is marked latest only once its Linux x86-64 files match a second, independent build and are signed.

@@ -289,7 +289,7 @@ jobs:
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           tpl=release-body.md
           [ "$MODE" = release ] || tpl=release-body-public.md
-          sed -e "s|<version>|$NAME|g" -e "s|<bump-sha>|${SHA:0:8}|g" -e "s|<run-url>|$run_url|g" -e "s|<image>|$RELEASE_IMAGE|g" -e "s|<tools>|$TOOLS|g" "$tpl" > body.md
+          sed -e "s|<version>|$NAME|g" -e "s|<bump-sha>|${SHA:0:8}|g" -e "s|<run-url>|$run_url|g" -e "s|<image>|$RELEASE_IMAGE|g" -e "s|<tools>|${TOOLS/, / and }|g" "$tpl" > body.md
           if [ "$MODE" = release ]; then
             bash .github/notes-section.sh "$VERSION" >> body.md
           else
